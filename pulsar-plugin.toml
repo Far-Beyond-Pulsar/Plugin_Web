@@ -1,0 +1,16 @@
+# The `pulsar.platform_web` plugin's descriptor. A project enables or disables it in its
+# Pulsar.toml (`[plugins]`); disabled, its targets are not checked and its
+# devices are not looked for. Its root crate carries this file
+# (`pulsar_plugins::installed!`).
+id = "pulsar.platform_web"
+name = "Web"
+description = "The web (WebAssembly) as a build target: not buildable yet"
+enabled_by_default = true
+provides = []
+requires = []
+
+# The plugin's root crate (the package in this directory): the one place it
+# registers everything it contributes. Build tooling only: a game never links
+# it.
+root = "platform_web_plugin"
+editor_only = true
