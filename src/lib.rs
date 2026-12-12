@@ -45,7 +45,7 @@ fn handles(platform: TargetPlatform) -> bool {
 
 fn requirements(context: &TargetContext<'_>) -> Vec<Requirement> {
     vec![
-        pulsar_platforms::rust_target(context.platform, context.project_root),
+        pulsar_platforms::std_target(context.platform, context.project_root),
         runtime(),
     ]
 }
