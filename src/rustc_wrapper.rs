@@ -283,8 +283,10 @@ mod tests {
         let through = chained(OsStr::new("rustc"), Some("sccache".into()));
         assert_eq!(through.get_program(), "sccache");
         assert_eq!(through.get_args().collect::<Vec<_>>(), ["rustc"]);
-        assert!(through
-            .get_envs()
-            .any(|(name, value)| name == NEXT && value.is_none()));
+        assert!(
+            through
+                .get_envs()
+                .any(|(name, value)| name == NEXT && value.is_none())
+        );
     }
 }

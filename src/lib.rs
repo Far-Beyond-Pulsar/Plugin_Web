@@ -40,10 +40,14 @@ const ENTRY: pulsar_platforms::entry::Entry = pulsar_platforms::entry::Entry {
     main: web_main,
 };
 
-/// The game's `main`. A browser loads no libraries, so SceneDB's implementation
-/// is linked in and installed before anything uses it.
+/// The game's `main`. A browser loads no libraries, so the profiler's and
+/// SceneDB's implementations are linked in and installed before anything uses
+/// them, the profiler first: SceneDB profiles.
 fn web_main(key: &str) -> String {
-    pulsar_platforms::entry::standalone_main_after(key, "    scenedb_impl::install_static();\n")
+    pulsar_platforms::entry::standalone_main_after(
+        key,
+        "    profiling_impl::install_static();\n    scenedb_impl::install_static();\n",
+    )
 }
 
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -359,10 +363,12 @@ mod tests {
     }
 
     #[test]
-    fn the_web_entry_installs_scenedb_before_the_game() {
+    fn the_web_entry_installs_the_implementations_before_the_game() {
         let main = web_main("0");
-        let install = main.find("scenedb_impl::install_static()").unwrap();
-        assert!(install < main.find("pulsar_game::").unwrap());
+        let profiler = main.find("profiling_impl::install_static()").unwrap();
+        let scenedb = main.find("scenedb_impl::install_static()").unwrap();
+        assert!(profiler < scenedb);
+        assert!(scenedb < main.find("pulsar_game::").unwrap());
     }
 
     #[test]
