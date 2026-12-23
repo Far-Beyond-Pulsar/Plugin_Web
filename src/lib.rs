@@ -40,14 +40,23 @@ const ENTRY: pulsar_platforms::entry::Entry = pulsar_platforms::entry::Entry {
     main: web_main,
 };
 
-/// The game's `main`. A browser loads no libraries, so the profiler's and
-/// SceneDB's implementations are linked in and installed before anything uses
-/// them, the profiler first: SceneDB profiles.
+/// What the game's `main` does first in a browser. `inventory`'s registrations
+/// are constructors, which a wasm32 module runs when it calls them. A browser
+/// loads no libraries, so the profiler's and SceneDB's implementations are
+/// linked in and installed before anything uses them, the profiler first:
+/// SceneDB profiles.
+const BEFORE_THE_GAME: &str = "    unsafe extern \"C\" {
+        fn __wasm_call_ctors();
+    }
+    // SAFETY: the linker's own function, called once, before anything reads a
+    // registration.
+    unsafe { __wasm_call_ctors() };
+    profiling_impl::install_static();
+    scenedb_impl::install_static();
+";
+
 fn web_main(key: &str) -> String {
-    pulsar_platforms::entry::standalone_main_after(
-        key,
-        "    profiling_impl::install_static();\n    scenedb_impl::install_static();\n",
-    )
+    pulsar_platforms::entry::standalone_main_after(key, BEFORE_THE_GAME)
 }
 
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
@@ -365,8 +374,10 @@ mod tests {
     #[test]
     fn the_web_entry_installs_the_implementations_before_the_game() {
         let main = web_main("0");
+        let registrations = main.find("unsafe { __wasm_call_ctors() }").unwrap();
         let profiler = main.find("profiling_impl::install_static()").unwrap();
         let scenedb = main.find("scenedb_impl::install_static()").unwrap();
+        assert!(registrations < profiler);
         assert!(profiler < scenedb);
         assert!(scenedb < main.find("pulsar_game::").unwrap());
     }
