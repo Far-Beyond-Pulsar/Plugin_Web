@@ -5,6 +5,11 @@
 //! gives a WebAssembly module. The requirements say so, so that a build stops
 //! before Cargo, and name the tools of this machine a web build needs. There is
 //! no packaging and nothing serves or opens a page.
+//!
+//! What a web build does differently from the others is here and in
+//! `rustc_wrapper.rs`: Cargo runs `rustc` through that program, which builds
+//! the engine's `dylib` crates as `rlib`, and the entry point links SceneDB's
+//! implementation in. Nothing a build for another target reads changes.
 
 use std::path::Path;
 
@@ -15,13 +20,31 @@ use pulsar_platforms::{
 
 pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
+#[cfg(test)]
+#[allow(dead_code)]
+mod rustc_wrapper;
+
+/// The source of the program a web build runs `rustc` through.
+const WRAPPER_SOURCE: &str = include_str!("rustc_wrapper.rs");
+const WRAPPER_NAME: &str = "pulsar-web-rustc";
+/// The wrapper's variable for the one the machine already uses.
+const NEXT_WRAPPER: &str = "PULSAR_WEB_NEXT_RUSTC_WRAPPER";
+const CC: &str = "CC_wasm32_unknown_unknown";
+const AR: &str = "AR_wasm32_unknown_unknown";
+
 /// A game here is a program of its own.
 const ENTRY: pulsar_platforms::entry::Entry = pulsar_platforms::entry::Entry {
     platform: "web",
     kind: pulsar_platforms::entry::EntryKind::Program,
     attributes: "",
-    main: pulsar_platforms::entry::standalone_main,
+    main: web_main,
 };
+
+/// The game's `main`. A browser loads no libraries, so SceneDB's implementation
+/// is linked in and installed before anything uses it.
+fn web_main(key: &str) -> String {
+    pulsar_platforms::entry::standalone_main_after(key, "    scenedb_impl::install_static();\n")
+}
 
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
     p.add(pulsar_plugins::PluginIcon {
@@ -35,7 +58,7 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         label: "Web",
         handles,
         requirements,
-        build_settings: |_| Ok(BuildSettings::default()),
+        build_settings,
         devices: None,
         prepare: Some(|context| pulsar_platforms::entry::prepare(context, &ENTRY)),
         package: None,
@@ -47,62 +70,179 @@ fn handles(platform: TargetPlatform) -> bool {
     platform.family() == PlatformFamily::Web
 }
 
+fn build_settings(context: &TargetContext<'_>) -> Result<BuildSettings, String> {
+    let root = context.project_root;
+    let wrapper = pulsar_platforms::host_program(root, WRAPPER_NAME, WRAPPER_SOURCE)?;
+    let next = pulsar_platforms::configured_rustc_wrapper(root);
+    Ok(settings(
+        &wrapper,
+        next,
+        c_compiler(find_llvm(
+            root,
+            CC,
+            "clang",
+            "--print-targets",
+            targets_wasm,
+        )),
+        c_archiver(find_llvm(root, AR, "llvm-ar", "--version", |_| true)),
+    ))
+}
+
+/// The environment of a web build's Cargo commands: the wrapper, what it runs
+/// next, and the C tools where they were found (they need not be on `PATH`).
+fn settings(
+    wrapper: &Path,
+    next: Option<String>,
+    compiler: (Requirement, Option<String>),
+    archiver: (Requirement, Option<String>),
+) -> BuildSettings {
+    let wrapper = wrapper.to_string_lossy().into_owned();
+    // Never itself, and empty rather than unset: the editor's own environment
+    // may hold a value.
+    let next = next.filter(|next| *next != wrapper).unwrap_or_default();
+    let mut env = vec![
+        ("RUSTC_WRAPPER".to_owned(), wrapper),
+        (NEXT_WRAPPER.to_owned(), next),
+    ];
+    for (variable, found) in [(CC, compiler.1), (AR, archiver.1)] {
+        env.extend(found.map(|program| (variable.to_owned(), program)));
+    }
+    BuildSettings { env }
+}
+
 fn requirements(context: &TargetContext<'_>) -> Vec<Requirement> {
     let root = context.project_root;
-    let clang = configured("CC_wasm32_unknown_unknown", "clang");
-    let archiver = configured("AR_wasm32_unknown_unknown", "llvm-ar");
     let bindgen = pulsar_platforms::ask(root, "wasm-bindgen", &["--version"]);
     vec![
         pulsar_platforms::std_target(context.platform, root),
-        c_compiler(pulsar_platforms::ask(root, &clang, &["--print-targets"])),
-        c_archiver(pulsar_platforms::ask(root, &archiver, &["--version"])),
+        c_compiler(find_llvm(
+            root,
+            CC,
+            "clang",
+            "--print-targets",
+            targets_wasm,
+        ))
+        .0,
+        c_archiver(find_llvm(root, AR, "llvm-ar", "--version", |_| true)).0,
         bindings(bindgen, locked(root)),
         runtime(),
     ]
 }
 
-/// The program the build scripts of C dependencies use: the one `variable`
-/// names, else `otherwise` from the `PATH`.
-fn configured(variable: &str, otherwise: &str) -> String {
-    std::env::var(variable)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| otherwise.to_owned())
+/// What looking for one of LLVM's programs found.
+enum Llvm {
+    /// The program to use.
+    Found(String),
+    /// There is one, which cannot do the job.
+    Unusable,
+    Absent,
+    Unknown(String),
 }
 
-const LLVM: &str = "Install LLVM (https://llvm.org) and put its `bin` folder on PATH";
-
-/// The C compiler for WebAssembly: the compression and cryptography libraries
-/// a game links are C. Not every `clang` can target it (Apple's cannot).
-fn c_compiler(targets: Result<ToolOutput, ToolError>) -> Requirement {
-    const NAME: &str = "Clang for WebAssembly";
-    let remedy = format!("{LLVM}, or set CC_wasm32_unknown_unknown to a clang that has wasm32");
-    match targets {
-        Ok(output) if output.success && output.stdout.contains("wasm32") => {
-            Requirement::met(NAME, "installed")
-        }
-        Ok(output) if output.success => {
-            Requirement::missing(NAME, "this clang cannot build for wasm32", remedy)
-        }
-        Ok(output) => Requirement::unknown(NAME, output.stderr.trim()),
-        Err(ToolError::Missing) => Requirement::missing(NAME, "clang is not installed", remedy),
-        Err(ToolError::Failed(why)) => Requirement::unknown(NAME, why),
+/// The places `program` of LLVM may be: only the one `variable` names when it
+/// is set; else the `PATH`, then where LLVM's own installers put it.
+fn llvm_candidates(
+    variable: Option<String>,
+    program: &str,
+    program_files: Option<String>,
+) -> Vec<String> {
+    if let Some(named) = variable.filter(|value| !value.trim().is_empty()) {
+        return vec![named];
     }
+    let mut found = vec![program.to_owned()];
+    if let Some(files) = program_files {
+        let installed = Path::new(&files).join("LLVM").join("bin");
+        found.push(
+            installed
+                .join(format!("{program}.exe"))
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if cfg!(target_os = "macos") {
+        for prefix in ["/opt/homebrew", "/usr/local"] {
+            found.push(format!("{prefix}/opt/llvm/bin/{program}"));
+        }
+    }
+    found
+}
+
+/// The first of `candidates` that runs and is good enough.
+fn search(
+    candidates: Vec<String>,
+    run: impl Fn(&str) -> Result<ToolOutput, ToolError>,
+    good: fn(&ToolOutput) -> bool,
+) -> Llvm {
+    let mut found = Llvm::Absent;
+    for candidate in candidates {
+        match run(&candidate) {
+            Ok(output) if output.success && good(&output) => return Llvm::Found(candidate),
+            Ok(output) if output.success => found = Llvm::Unusable,
+            Ok(output) => found = Llvm::Unknown(output.stderr.trim().to_owned()),
+            Err(ToolError::Missing) => {}
+            Err(ToolError::Failed(why)) => found = Llvm::Unknown(why),
+        }
+    }
+    found
+}
+
+fn find_llvm(
+    root: &Path,
+    variable: &str,
+    program: &str,
+    argument: &str,
+    good: fn(&ToolOutput) -> bool,
+) -> Llvm {
+    let candidates = llvm_candidates(
+        std::env::var(variable).ok(),
+        program,
+        std::env::var("ProgramFiles").ok(),
+    );
+    search(
+        candidates,
+        |candidate| pulsar_platforms::ask(root, candidate, &[argument]),
+        good,
+    )
+}
+
+/// Not every `clang` can target WebAssembly (Apple's cannot).
+fn targets_wasm(output: &ToolOutput) -> bool {
+    output.stdout.contains("wasm32")
+}
+
+const LLVM: &str = "Install LLVM (https://llvm.org)";
+
+/// The C compiler for WebAssembly, and where it is: the compression and
+/// cryptography libraries a game links are C.
+fn c_compiler(found: Llvm) -> (Requirement, Option<String>) {
+    const NAME: &str = "Clang for WebAssembly";
+    let remedy = format!("{LLVM}, or set {CC} to a clang that has wasm32");
+    let requirement = match found {
+        Llvm::Found(program) => {
+            return (Requirement::met(NAME, program.clone()), Some(program));
+        }
+        Llvm::Unusable => Requirement::missing(NAME, "this clang cannot build for wasm32", remedy),
+        Llvm::Absent => Requirement::missing(NAME, "clang is not installed", remedy),
+        Llvm::Unknown(why) => Requirement::unknown(NAME, why),
+    };
+    (requirement, None)
 }
 
 /// The archiver for the compiled C.
-fn c_archiver(version: Result<ToolOutput, ToolError>) -> Requirement {
+fn c_archiver(found: Llvm) -> (Requirement, Option<String>) {
     const NAME: &str = "LLVM archiver (llvm-ar)";
-    match version {
-        Ok(output) if output.success => Requirement::met(NAME, "installed"),
-        Ok(output) => Requirement::unknown(NAME, output.stderr.trim()),
-        Err(ToolError::Missing) => Requirement::missing(
+    let requirement = match found {
+        Llvm::Found(program) => {
+            return (Requirement::met(NAME, program.clone()), Some(program));
+        }
+        Llvm::Unusable | Llvm::Absent => Requirement::missing(
             NAME,
             "llvm-ar is not installed",
-            format!("{LLVM}, or set AR_wasm32_unknown_unknown"),
+            format!("{LLVM}, or set {AR}"),
         ),
-        Err(ToolError::Failed(why)) => Requirement::unknown(NAME, why),
-    }
+        Llvm::Unknown(why) => Requirement::unknown(NAME, why),
+    };
+    (requirement, None)
 }
 
 /// The `wasm-bindgen` version the project builds with.
@@ -166,11 +306,68 @@ mod tests {
     }
 
     #[test]
-    fn a_clang_without_webassembly_is_not_enough() {
-        assert!(!c_compiler(printed("  wasm32 - WebAssembly 32-bit")).is_missing());
-        assert!(c_compiler(printed("  aarch64 - AArch64")).is_missing());
-        assert!(c_compiler(Err(ToolError::Missing)).is_missing());
-        assert!(c_archiver(Err(ToolError::Missing)).is_missing());
+    fn llvm_is_found_off_the_path_and_a_clang_without_webassembly_is_passed_over() {
+        let candidates = llvm_candidates(None, "clang", Some("files".into()));
+        assert_eq!(candidates[0], "clang");
+        assert!(candidates[1].contains("LLVM"));
+        assert_eq!(
+            llvm_candidates(Some("mine".into()), "clang", Some("files".into())),
+            ["mine"]
+        );
+        let run = |candidate: &str| match candidate {
+            "apple" => printed("  aarch64 - AArch64"),
+            "llvm" => printed("  wasm32 - WebAssembly 32-bit"),
+            _ => Err(ToolError::Missing),
+        };
+        let look = |candidates: &[&str]| {
+            let candidates = candidates.iter().map(|c| (*c).to_owned()).collect();
+            c_compiler(search(candidates, run, targets_wasm))
+        };
+        assert_eq!(look(&["apple", "llvm"]).1.as_deref(), Some("llvm"));
+        assert!(look(&["apple"]).0.is_missing());
+        assert!(look(&["gone"]).0.is_missing());
+        assert!(c_archiver(Llvm::Absent).0.is_missing());
+    }
+
+    #[test]
+    fn a_web_build_goes_through_the_wrapper_and_keeps_the_machines_own() {
+        let found = || c_compiler(Llvm::Found("c:/llvm/clang".into()));
+        let get = |settings: &BuildSettings, name: &str| {
+            settings
+                .env
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, value)| value.clone())
+        };
+        let made = settings(
+            Path::new("tools/w"),
+            Some("sccache".into()),
+            found(),
+            c_archiver(Llvm::Absent),
+        );
+        assert_eq!(get(&made, "RUSTC_WRAPPER").as_deref(), Some("tools/w"));
+        assert_eq!(get(&made, NEXT_WRAPPER).as_deref(), Some("sccache"));
+        assert_eq!(get(&made, CC).as_deref(), Some("c:/llvm/clang"));
+        assert_eq!(get(&made, AR), None);
+        let again = settings(
+            Path::new("tools/w"),
+            Some("tools/w".into()),
+            found(),
+            found(),
+        );
+        assert_eq!(get(&again, NEXT_WRAPPER).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn the_web_entry_installs_scenedb_before_the_game() {
+        let main = web_main("0");
+        let install = main.find("scenedb_impl::install_static()").unwrap();
+        assert!(install < main.find("pulsar_game::").unwrap());
+    }
+
+    #[test]
+    fn the_wrappers_variable_is_the_one_it_reads() {
+        assert_eq!(rustc_wrapper::NEXT, NEXT_WRAPPER);
     }
 
     #[test]
