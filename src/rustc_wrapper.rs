@@ -17,6 +17,8 @@
 //! file): `std` only, which is why it reads argument files with `std::fs`. The
 //! plugin compiles it as a module for its tests only.
 
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Command;
