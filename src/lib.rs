@@ -21,7 +21,7 @@ use pulsar_platforms::{
 pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod rustc_wrapper;
 
 /// The source of the program a web build runs `rustc` through.

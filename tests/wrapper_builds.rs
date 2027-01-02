@@ -2,6 +2,8 @@
 //! has none of, builds for it through the real program, and a second build does
 //! nothing. Skipped, saying so, without the wasm32 standard library.
 
+#![expect(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
